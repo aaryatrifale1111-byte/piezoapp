@@ -16,7 +16,8 @@ per-axis "um_per_step" setting (an estimate - calibration absorbs the error).
 The SmarAct DLLs are loaded with ctypes, so no SmarAct Python package is needed.
 NOTE: a 64-bit Python/EXE needs the 64-bit DLL (usually in a "lib64" folder).
 """
-
+import re
+import socket
 import ctypes
 import glob
 import os
@@ -349,5 +350,174 @@ class MCS2Stage:
             self.lib.SA_CTL_Close(self.h)
             self.lib = None
 
+# --------------------------------------------------------------------------- #
+#  MCS over the ASCII interface (serial or TCP) - no DLL needed.
+#  !! Command strings are from memory of the MCS ASCII reference. Check each
+#  !! one in SmarAct's ASCII Terminal and edit CMD / REPLY to match your manual.
+# --------------------------------------------------------------------------- #
+CMD = {
+    "status":   ":GS{ch}",                        # expects reply :S<ch>,<status>
+    "position": ":GP{ch}",                        # expects reply :P<ch>,<nm>
+    "move_rel": ":MPR{ch},{nm},{hold}",           # closed-loop relative move (nm)
+    "step":     ":MST{ch},{steps},{amp},{freq}",  # open-loop step move
+    "stop":     ":S{ch}",
+}
+REPLY = {
+    "status":   r":S{ch},(-?\d+)",
+    "position": r":P{ch},(-?\d+)",
+}
 
-BACKENDS = {"Simulation": SimStage, "SmarAct MCS": MCSStage, "SmarAct MCS2": MCS2Stage}
+
+class _TcpLink:
+    def __init__(self, host, port):
+        self.s = socket.create_connection((host, port), timeout=3)
+        self.buf = b""
+
+    def send(self, text):
+        self.s.sendall(text.encode() + b"\n")
+
+    def readline(self, timeout=2.0):
+        self.s.settimeout(timeout)
+        try:
+            while b"\n" not in self.buf:
+                chunk = self.s.recv(256)
+                if not chunk:
+                    raise StageError("Connection closed by the controller")
+                self.buf += chunk
+        except socket.timeout:
+            raise StageError("No reply from the controller")
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line.decode(errors="ignore").strip()
+
+    def close(self):
+        self.s.close()
+
+
+class _SerialLink:
+    def __init__(self, port, baud):
+        try:
+            import serial
+        except ImportError:
+            raise StageError("pyserial is not installed (pip install pyserial)")
+        self.s = serial.Serial(port, baud, timeout=2)
+
+    def send(self, text):
+        self.s.write(text.encode() + b"\n")
+
+    def readline(self, timeout=2.0):
+        self.s.timeout = timeout
+        line = self.s.readline().decode(errors="ignore").strip()
+        if not line:
+            raise StageError("No reply from the controller")
+        return line
+
+    def close(self):
+        self.s.close()
+
+
+class MCSAsciiStage:
+    name = "SmarAct MCS (ASCII)"
+    STOPPED, HOLDING = 0, 3
+
+    def __init__(self, locator="", um_per_step=None, step_amplitude=4095,
+                 step_frequency=1000, hold_ms=0, max_channels=8):
+        self.locator = locator
+        self.um_per_step = um_per_step or {}
+        self.amp, self.freq, self.hold = int(step_amplitude), int(step_frequency), int(hold_ms)
+        self.max_channels = max_channels
+        self.link = None
+        self._ch = []
+        self.lock = threading.RLock()
+
+    def _open(self):
+        loc = self.locator.strip()
+        try:
+            if ":" in loc and not loc.upper().startswith("COM"):
+                host, port = loc.rsplit(":", 1)
+                return _TcpLink(host, int(port))
+            if loc:
+                port, _, baud = loc.partition(",")
+                return _SerialLink(port.strip(), int(baud or 115200))
+        except (OSError, ValueError) as e:
+            raise StageError(f"Cannot open '{loc}': {e}")
+        raise StageError("Type the connection in the Locator box: COM3,115200 or 192.168.1.10:PORT")
+
+    def _ask(self, key, **kw):
+        with self.lock:
+            self.link.send(CMD[key].format(**kw))
+            return self.link.readline()
+
+    def _int(self, key, ch):
+        line = self._ask(key, ch=ch)
+        m = re.match(REPLY[key].format(ch=ch), line)
+        if not m:
+            raise StageError(f"Unexpected reply to '{key}': {line!r}")
+        return int(m.group(1))
+
+    def connect(self):
+        self.link = self._open()
+        self._ch = []
+        for i in range(self.max_channels):
+            try:
+                self._int("status", i)
+            except StageError:
+                break
+            try:
+                self._int("position", i)
+                sensor = True
+            except StageError:
+                sensor = False
+            self._ch.append({"index": i, "sensor": sensor})
+        if not self._ch:
+            self.close()
+            raise StageError("Controller did not answer the status command - "
+                             "check the connection and the CMD table.")
+
+    def channels(self):
+        return list(self._ch)
+
+    def has_sensor(self, ch):
+        return self._ch[ch]["sensor"]
+
+    def position_um(self, ch):
+        if not self.has_sensor(ch):
+            return None
+        return self._int("position", ch) / 1000.0     # nm -> um
+
+    def move_rel_um(self, ch, d_um):
+        if self.has_sensor(ch):
+            self._ask("move_rel", ch=ch, nm=int(round(d_um * 1000)), hold=self.hold)
+        else:
+            steps = int(round(d_um / float(self.um_per_step.get(ch, 0.05))))
+            if steps == 0:
+                return
+            self._ask("step", ch=ch, steps=steps, amp=self.amp, freq=self.freq)
+        self._wait(ch)
+
+    def _wait(self, ch, timeout=10.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self._int("status", ch) in (self.STOPPED, self.HOLDING):
+                return
+            time.sleep(0.01)
+        self.stop(ch)
+        raise StageError(f"Channel {ch} did not finish moving within {timeout}s - stopped.")
+
+    def stop(self, ch):
+        if self.link:
+            self._ask("stop", ch=ch)
+
+    def stop_all(self):
+        for c in self._ch:
+            try:
+                self.stop(c["index"])
+            except Exception:
+                pass
+
+    def close(self):
+        if self.link:
+            self.stop_all()
+            self.link.close()
+            self.link = None
+BACKENDS = {"Simulation": SimStage, "SmarAct MCS": MCSStage,
+            "SmarAct MCS2": MCS2Stage, "SmarAct MCS (ASCII)": MCSAsciiStage}

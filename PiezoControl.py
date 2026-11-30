@@ -19,7 +19,7 @@ from piezo import settings as S
 from piezo.controller import Controller
 from piezo.receiver import TrackerReceiver
 from piezo.simtracker import SimTracker
-from piezo.stages import BACKENDS, MCS2Stage, MCSStage, SimStage
+from piezo.stages import BACKENDS, MCS2Stage, MCSAsciiStage, MCSStage, SimStage
 
 AXES = ("focus", "x", "y")
 AXIS_LABEL = {"focus": "Focus (Z)", "x": "X", "y": "Y"}
@@ -325,6 +325,8 @@ class App:
             st = SimStage()
         elif b == "SmarAct MCS":
             st = MCSStage(c["dll_path"], c["locator"], ups, c["step_amplitude"], c["step_frequency"], c["hold_ms"])
+        elif b == "SmarAct MCS (ASCII)":
+            st = MCSAsciiStage(c["locator"], ups, c["step_amplitude"], c["step_frequency"], c["hold_ms"])
         else:
             st = MCS2Stage(c["dll_path"], c["locator"], ups)
         self.b_connect.config(state="disabled")
