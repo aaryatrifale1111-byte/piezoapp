@@ -16,11 +16,11 @@ if errorlevel 1 (
   pause & exit /b 1
 )
 echo.
-echo === Installing PyInstaller ===
-python -m pip install --upgrade pyinstaller
+echo === Installing PyInstaller and pyserial ===
+python -m pip install --upgrade pyinstaller pyserial
 echo.
 echo === Building ===
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name PiezoControl PiezoControl.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --hidden-import serial --name PiezoControl PiezoControl.py
 if errorlevel 1 ( echo BUILD FAILED & pause & exit /b 1 )
 python -m PyInstaller --noconfirm --onefile --console --name listener listener.py
 echo.
